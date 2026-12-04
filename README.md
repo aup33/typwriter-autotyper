@@ -7,6 +7,8 @@ just a simple autotyper to do the typewriter things
 - mistake rate - allows you to get a specific mistake rate over the lection
 - hide mode - allows you to hide the gui with a key combo and make it visibale again if you need it if it is invisable the programm still runs
 
+### dont use this for something like exams its for educational purpose 
+
  ## Preview
  <img width="1919" height="924" alt="image" src="https://github.com/user-attachments/assets/9a98ff46-bb60-4f16-bb5e-d5c441814033" />
 <img width="1919" height="924" alt="image" src="https://github.com/user-attachments/assets/c3fa414b-4fca-49fb-81d0-8795c12fbaff" />

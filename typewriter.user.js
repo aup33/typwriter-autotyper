@@ -10,10 +10,35 @@
 // ==/UserScript==
 
 (() => {
-  const SELECTOR = '#text_todo_1 > span';
+  // ============================================================
+  // CANVAS HOOK — INSTALLED BEFORE ANYTHING ELSE.
+  // Keeps a private copy in window.__atCanvasState so the game
+  // can't stomp document.nextLetter, and can be reinstalled if
+  // the game replaces fillText.
+  // ============================================================
+  const atState = window.__atCanvasState || (window.__atCanvasState = { win: '', next: undefined });
 
-  
-  if (window.__autotyper) window.__autotyper.destroy();
+  const installHook = () => {
+    const proto = CanvasRenderingContext2D.prototype;
+    if (proto.fillText === proto.__atOurFillText) return; // already ours
+    const prev = proto.fillText;
+    const ours = function (text, x, y, ...rest) {
+      if (typeof text === 'string' && text.length) {
+        atState.win  = text;
+        atState.next = text.charAt(0);
+        try { window.currentRemainingWindow = text; window.nextLetter = text.charAt(0); } catch {}
+        try { document.remainingWindow = text; document.nextLetter = text.charAt(0); } catch {}
+      }
+      return prev.call(this, text, x, y, ...rest);
+    };
+    proto.__atOurFillText = ours;
+    proto.fillText = ours;
+  };
+  installHook();
+  // ============================================================
+
+  if (window.__autotyper) { try { window.__autotyper.destroy(); } catch {} }
+  document.querySelectorAll('#at-panel').forEach(el => el.remove());
 
   const sleep = ms => new Promise(r => setTimeout(r, ms));
 
@@ -21,16 +46,11 @@
   const KPM_MIN = 30, KPM_MAX = 100000;
 
   const cfg = {
-    kpm: 300,        
-    errorRate: 2,    
-    correct: true,   
-    manual: false,   
-    hidden: false,   
+    kpm: 300, errorRate: 2, correct: true, manual: false, hidden: false,
     hotkey: { key: 'h', ctrl: true, shift: true, alt: false },
     running: false
   };
 
-  
   try {
     const saved = JSON.parse(localStorage.getItem(STORE) || '{}');
     if (Number.isFinite(saved.kpm))       cfg.kpm = Math.min(KPM_MAX, Math.max(KPM_MIN, saved.kpm));
@@ -39,7 +59,7 @@
     if (typeof saved.manual  === 'boolean') cfg.manual  = saved.manual;
     if (typeof saved.hidden  === 'boolean') cfg.hidden  = saved.hidden;
     if (saved.hotkey && typeof saved.hotkey.key === 'string') cfg.hotkey = saved.hotkey;
-  } catch (e) {  }
+  } catch (e) {}
 
   const save = () => {
     try {
@@ -47,28 +67,33 @@
         kpm: cfg.kpm, errorRate: cfg.errorRate, correct: cfg.correct,
         manual: cfg.manual, hidden: cfg.hidden, hotkey: cfg.hotkey
       }));
-    } catch (e) {  }
+    } catch (e) {}
   };
 
-  
   const posToKpm = p => Math.round(KPM_MIN * Math.pow(KPM_MAX / KPM_MIN, p / 1000));
   const kpmToPos = k => Math.round(1000 * Math.log(k / KPM_MIN) / Math.log(KPM_MAX / KPM_MIN));
-  const fmtKpm = k => k >= 10000 ? Math.round(k / 1000) + 'k'
-                    : k >= 1000  ? (k / 1000).toFixed(1) + 'k'
-                    : String(k);
+  const fmtKpm  = k => k >= 10000 ? Math.round(k / 1000) + 'k'
+                     : k >= 1000 ? (k / 1000).toFixed(1) + 'k'
+                     : String(k);
 
-  
+  // Declared with `let` so focusHandler can't hit the TDZ.
+  let panel = null;
 
-  let target = null;   
-
-  
-  const focusHandler = e => {
-    if (panel.contains(e.target)) return;
-    if (e.target && 'value' in e.target && e.target.matches('input, textarea')) target = e.target;
+  const focusHandler = (e) => {
+    if (panel && panel.contains(e.target)) return;
+    // We no longer remember a `target` — getTarget() uses activeElement.
   };
   document.addEventListener('focusin', focusHandler, true);
 
-  
+  // The single source of truth for where keystrokes should go.
+  // Falls back to <body> for canvas games, keeps <input> for real inputs,
+  // and NEVER returns something inside our own panel.
+  const getTarget = () => {
+    const a = document.activeElement;
+    if (a && a !== document.documentElement && !(panel && panel.contains(a))) return a;
+    return document.body || document;
+  };
+
   const setValue = (el, value) => {
     const proto = el instanceof HTMLTextAreaElement
       ? HTMLTextAreaElement.prototype
@@ -84,57 +109,49 @@
     return { key: char, code: '', keyCode: char.charCodeAt(0) };
   };
 
-  const ensureFocus = () => {
-    if (target && document.activeElement !== target) target.focus({ preventScroll: true });
-    return target || document.activeElement;
-  };
-
   const typeChar = (char) => {
-    const input = ensureFocus();
-    if (!input || !('value' in input)) return false;
-
+    const el = getTarget();
+    const real = el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement;
     const info = keyInfo(char);
     const init = { ...info, which: info.keyCode, bubbles: true, cancelable: true, composed: true };
 
-    
-    const kd = input.dispatchEvent(new KeyboardEvent('keydown', init));
-    const kp = kd && input.dispatchEvent(new KeyboardEvent('keypress', { ...init, charCode: info.keyCode }));
+    const kd = el.dispatchEvent(new KeyboardEvent('keydown', init));
+    const kp = kd && el.dispatchEvent(new KeyboardEvent('keypress', { ...init, charCode: info.keyCode }));
 
-    if (kd && kp) {
-      const value = input.value ?? '';
-      const start = input.selectionStart ?? value.length;
-      const end   = input.selectionEnd   ?? start;
-      setValue(input, value.slice(0, start) + char + value.slice(end));
-      try { input.setSelectionRange(start + 1, start + 1); } catch {}
-      input.dispatchEvent(new InputEvent('input', {
+    if (real && kd && kp) {
+      const value = el.value ?? '';
+      const start = el.selectionStart ?? value.length;
+      const end   = el.selectionEnd   ?? start;
+      setValue(el, value.slice(0, start) + char + value.slice(end));
+      try { el.setSelectionRange(start + 1, start + 1); } catch {}
+      el.dispatchEvent(new InputEvent('input', {
         bubbles: true, cancelable: true, inputType: 'insertText', data: char
       }));
     }
-    input.dispatchEvent(new KeyboardEvent('keyup', init));
+    el.dispatchEvent(new KeyboardEvent('keyup', init));
     stats.chars++;
     return true;
   };
 
   const typeBackspace = () => {
-    const input = ensureFocus();
-    if (!input || !('value' in input)) return;
+    const el = getTarget();
+    const real = el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement;
     const init = { key: 'Backspace', code: 'Backspace', keyCode: 8, which: 8, bubbles: true, cancelable: true, composed: true };
-    const kd = input.dispatchEvent(new KeyboardEvent('keydown', init));
-    if (kd) {
-      const value = input.value ?? '';
-      const start = input.selectionStart ?? value.length;
-      const end   = input.selectionEnd   ?? start;
+    const kd = el.dispatchEvent(new KeyboardEvent('keydown', init));
+    if (real && kd) {
+      const value = el.value ?? '';
+      const start = el.selectionStart ?? value.length;
+      const end   = el.selectionEnd   ?? start;
       const from  = start === end ? Math.max(0, start - 1) : start;
-      setValue(input, value.slice(0, from) + value.slice(end));
-      try { input.setSelectionRange(from, from); } catch {}
-      input.dispatchEvent(new InputEvent('input', {
+      setValue(el, value.slice(0, from) + value.slice(end));
+      try { el.setSelectionRange(from, from); } catch {}
+      el.dispatchEvent(new InputEvent('input', {
         bubbles: true, cancelable: true, inputType: 'deleteContentBackward', data: null
       }));
     }
-    input.dispatchEvent(new KeyboardEvent('keyup', init));
+    el.dispatchEvent(new KeyboardEvent('keyup', init));
   };
 
-  
   const NEIGHBOURS = {
     a:'qswy', b:'vghn', c:'xdfv', d:'serfcx', e:'wsdr', f:'drtgvc', g:'ftzhbv',
     h:'gzujnb', i:'ujko', j:'huiknm', k:'jiolm', l:'koep', m:'njk', n:'bhjm',
@@ -153,24 +170,15 @@
 
   const delayNow = () => {
     const base = 60000 / Math.max(1, cfg.kpm);
-    return base < 4 ? base : base * (0.75 + Math.random() * 0.5); 
+    return base < 4 ? base : base * (0.75 + Math.random() * 0.5);
   };
 
-  
-  
   let lastYield = 0;
   const pace = async (factor = 1) => {
     const d = delayNow() * factor;
-    if (d >= 4) {
-      await sleep(d);
-      lastYield = performance.now();
-    } else if (performance.now() - lastYield > 8) {
-      await sleep(0);
-      lastYield = performance.now();
-    }
+    if (d >= 4) { await sleep(d); lastYield = performance.now(); }
+    else if (performance.now() - lastYield > 8) { await sleep(0); lastYield = performance.now(); }
   };
-
-  
 
   const stats = { chars: 0, errors: 0 };
   let sampleChars = 0, sampleTime = performance.now(), measured = 0;
@@ -186,8 +194,35 @@
     return measured;
   };
 
-  
+  // ---- Canvas-derived text source (prefers private state) ----
+  const readNext = () => {
+    if (typeof atState.next === 'string' && atState.next.length) return atState.next;
+    const n = document.nextLetter;
+    if (typeof n === 'string' && n.length) return n;
+    const w = document.remainingWindow;
+    if (typeof w === 'string' && w.length) return w.charAt(0);
+    const ww = window.currentRemainingWindow;
+    if (typeof ww === 'string' && ww.length) return ww.charAt(0);
+    return undefined;
+  };
+  const readWindow = () => {
+    if (typeof atState.win === 'string' && atState.win.length) return atState.win;
+    if (typeof document.remainingWindow === 'string') return document.remainingWindow;
+    if (typeof window.currentRemainingWindow === 'string') return window.currentRemainingWindow;
+    return '';
+  };
 
+  async function waitForAdvance(before, timeoutMs) {
+    if (readWindow() !== before) return true;
+    const t0 = performance.now();
+    while (performance.now() - t0 < timeoutMs) {
+      await sleep(0);
+      if (readWindow() !== before) return true;
+    }
+    return false;
+  }
+
+  // ---- Auto mode ----
   let stuck = 0;
   let looping = false;
 
@@ -196,44 +231,36 @@
     looping = true;
     try {
       while (cfg.running && !cfg.manual) {
-        const el = document.querySelector(SELECTOR);
-        if (!el) { setStatus('Element not found', true); stop(); return; }
+        const char = readNext();
+        if (char === undefined) { await sleep(50); continue; }
 
-        const text = (el.textContent || '').replace(/\u00A0/g, ' ');
-        if (!text.length) { await sleep(50); continue; }
-
-        for (const char of text) {
-          if (!cfg.running || cfg.manual) return;
-
-          
-          if (Math.random() * 100 < cfg.errorRate) {
-            const wrong = typoFor(char);
-            if (wrong) {
-              typeChar(wrong);
-              stats.errors++;
-              await pace(1.5);
-              if (cfg.correct) {
-                typeBackspace();
-                await pace();
-              }
-            }
+        if (Math.random() * 100 < cfg.errorRate) {
+          const wrong = typoFor(char);
+          if (wrong) {
+            typeChar(wrong);
+            stats.errors++;
+            await pace(1.5);
+            if (cfg.correct) { typeBackspace(); await pace(); }
           }
-
-          typeChar(char);
-          await pace();
         }
 
-        const next = document.querySelector(SELECTOR);
-        if (next && (next.textContent || '').replace(/\u00A0/g, ' ') === text) {
-          if (++stuck > 25) { setStatus('Stuck at ' + JSON.stringify(text), true); stop(); return; }
+        const before = readWindow();
+        typeChar(char);
+        await pace();
+
+        if (!(await waitForAdvance(before, 200))) {
+          if (++stuck > 25) {
+            setStatus('Stuck at ' + JSON.stringify(before.slice(0, 20)), true);
+            stop();
+            return;
+          }
         } else stuck = 0;
       }
     } finally { looping = false; }
   }
 
-  
-
-  let binding = false;   
+  // ---- Ghost-mode helpers ----
+  let binding = false;
 
   const hotkeyLabel = (hk) => {
     const parts = [];
@@ -243,27 +270,12 @@
     parts.push(hk.key.length === 1 ? hk.key.toUpperCase() : hk.key);
     return parts.join('+');
   };
-
   const normKey = k => k.length === 1 ? k.toLowerCase() : k;
-
   const matchHotkey = (e, hk) =>
     normKey(e.key || '') === normKey(hk.key) &&
     !!e.ctrlKey === !!hk.ctrl && !!e.shiftKey === !!hk.shift && !!e.altKey === !!hk.alt;
 
-  
-  
-
-  let buffer = '';          
-  let queue = [];           
-
-  const peekChar = () => {
-    if (!buffer.length) {
-      const el = document.querySelector(SELECTOR);
-      buffer = (el ? el.textContent || '' : '').replace(/\u00A0/g, ' ');
-    }
-    return buffer[0];
-  };
-
+  let queue = [];
   const nextAction = () => {
     if (!queue.length) {
       queue = Math.random() * 100 < cfg.errorRate
@@ -275,40 +287,32 @@
 
   function step() {
     const action = nextAction();
-
     if (action === 'back') { typeBackspace(); return; }
-
-    const char = peekChar();
-    if (char === undefined) { setStatus('no character in element', true); return; }
-
+    const char = readNext();
+    if (char === undefined) { setStatus('no next letter', true); return; }
     if (action === 'typo') {
       const wrong = typoFor(char);
       if (wrong) { typeChar(wrong); stats.errors++; return; }
-      queue.length = 0; 
+      queue.length = 0;
     }
-
     typeChar(char);
-    buffer = buffer.slice(1);
   }
 
-  
-  
+  // ---- Ghost-mode interceptor ----
   const swallow = (e) => {
     if (!cfg.running || !cfg.manual || !e.isTrusted) return;
-    if (binding || matchHotkey(e, cfg.hotkey)) return;   
-    if (e.ctrlKey || e.metaKey || e.altKey) return;      
-    if (e.key && e.key.length !== 1 && e.key !== 'Enter') return; 
-    const input = target || document.activeElement;
-    if (e.target !== input) return;                      
-
+    if (binding || matchHotkey(e, cfg.hotkey)) return;
+    if (e.ctrlKey || e.metaKey || e.altKey) return;
+    if (e.key && e.key.length !== 1 && e.key !== 'Enter') return;
+    if (panel && panel.contains(e.target)) return;   // typing inside our own UI
+    if (readNext() === undefined) return;             // nothing to type — don't eat keys
     e.preventDefault();
     e.stopImmediatePropagation();
     if (e.type === 'keydown') step();
   };
   ['keydown', 'keypress', 'keyup'].forEach(t => document.addEventListener(t, swallow, true));
 
-  
-
+  // ===== UI =====
   const style = document.createElement('style');
   style.textContent = `
     #at-panel{position:fixed;right:16px;bottom:16px;z-index:2147483647;width:250px;
@@ -347,7 +351,7 @@
   `;
   document.head.appendChild(style);
 
-  const panel = document.createElement('div');
+  panel = document.createElement('div');
   panel.id = 'at-panel';
   panel.innerHTML = `
     <div class="at-head"><span>⌨️ Auto-Typer</span><span class="at-btns"><span class="at-min" title="Hide">–</span><span class="at-x" title="Close">×</span></span></div>
@@ -371,7 +375,6 @@
   const statusEl = $('at-status');
   const setStatus = (msg, err) => { statusEl.textContent = msg || ''; statusEl.classList.toggle('at-err', !!err); };
 
-  
   $('at-kpm').value = kpmToPos(cfg.kpm);
   $('at-err').value = cfg.errorRate;
   $('at-fix').checked = cfg.correct;
@@ -380,7 +383,6 @@
   $('at-err-v').textContent = cfg.errorRate + ' %';
   $('at-speed').classList.toggle('at-off', cfg.manual);
 
-  
   $('at-kpm').addEventListener('input', e => {
     cfg.kpm = posToKpm(+e.target.value);
     $('at-kpm-v').textContent = fmtKpm(cfg.kpm) + ' CPM';
@@ -394,35 +396,30 @@
   $('at-manual').addEventListener('change', e => {
     cfg.manual = e.target.checked;
     queue.length = 0;
-    buffer = '';
     $('at-speed').classList.toggle('at-off', cfg.manual);
     save();
     if (cfg.running) {
       setStatus(cfg.manual ? 'Ghost mode: just start typing' : 'running …');
-      if (!cfg.manual) run();   
+      if (!cfg.manual) run();
     }
   });
 
-  
   $('at-kpm').addEventListener('change', save);
   $('at-err').addEventListener('change', save);
 
-  
-  panel.addEventListener('pointerup', () => setTimeout(ensureFocus, 0));
+  // Blur the panel after pointer interactions so the game keeps focus.
+  panel.addEventListener('pointerup', () => {
+    const a = document.activeElement;
+    if (a && panel.contains(a)) { try { a.blur(); } catch {} }
+  });
 
   function start() {
-    if (!target) target = document.activeElement;
-    if (!target || !('value' in target) || panel.contains(target)) {
-      setStatus('Click into the page\'s text field first!', true);
-      return;
-    }
     stuck = 0;
     queue.length = 0;
-    buffer = '';
     cfg.running = true;
     btn.textContent = '■ Stop';
     btn.classList.add('at-on');
-    ensureFocus();
+    installHook();                        // defensive re-hook
     if (cfg.manual) {
       setStatus('Ghost mode: just start typing');
     } else {
@@ -441,14 +438,11 @@
   btn.addEventListener('click', () => cfg.running ? stop() : start());
   panel.querySelector('.at-x').addEventListener('click', () => window.__autotyper.destroy());
 
-  
-  
-
   const setHidden = (hide) => {
     cfg.hidden = hide;
     panel.classList.toggle('at-hidden', hide);
     save();
-    ensureFocus();
+    // Do NOT force focus somewhere else — hiding used to steal focus from the game.
   };
 
   panel.querySelector('.at-min').addEventListener('click', () => setHidden(true));
@@ -463,9 +457,8 @@
   });
 
   const hotkey = (e) => {
-    
     if (binding) {
-      if (['Shift', 'Control', 'Alt', 'Meta'].includes(e.key)) return; 
+      if (['Shift', 'Control', 'Alt', 'Meta'].includes(e.key)) return;
       e.preventDefault();
       e.stopImmediatePropagation();
       binding = false;
@@ -477,10 +470,8 @@
           : '');
       } else setStatus('');
       keyEl.textContent = hotkeyLabel(cfg.hotkey);
-      ensureFocus();
       return;
     }
-
     if (matchHotkey(e, cfg.hotkey)) {
       e.preventDefault();
       e.stopImmediatePropagation();
@@ -491,7 +482,14 @@
 
   if (cfg.hidden) panel.classList.add('at-hidden');
 
+  // Re-attach panel/style if the game nukes the DOM, re-hook fillText if needed.
   const ticker = setInterval(() => {
+    try {
+      if (panel && !panel.isConnected && document.body) document.body.appendChild(panel);
+      if (!style.isConnected && document.head) document.head.appendChild(style);
+      const proto = CanvasRenderingContext2D.prototype;
+      if (proto.fillText !== proto.__atOurFillText) installHook();
+    } catch {}
     $('at-s1').textContent = stats.chars + ' chars';
     $('at-s2').textContent = stats.errors + ' errors';
     $('at-s3').textContent = (cfg.running ? liveKpm() : 0) + ' CPM';
@@ -514,5 +512,5 @@
     }
   };
 
-  setStatus('Click into the text field, then Start.');
+  setStatus('Click into the page, then Start.');
 })();
